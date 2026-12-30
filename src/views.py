@@ -13,6 +13,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_XLSX = os.path.join(BASE_DIR, "..", "data", "operations.xlsx")
 DEFAULT_CSV = os.path.join(BASE_DIR, "..", "data", "operations.csv")
 DEFAULT_SETTINGS = os.path.join(BASE_DIR, "..", "data", "user_settings.json")
 
@@ -23,20 +24,33 @@ logger = logging.getLogger(__name__)
 if not logger.handlers:
     logger.setLevel(logging.DEBUG)
     _handler = logging.FileHandler(LOG_DIR / "views.log", mode="w", encoding="utf-8")
-    _handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+    _handler.setFormatter(
+        logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+    )
     logger.addHandler(_handler)
 
 
-def read_transactions(file_path: str = DEFAULT_CSV) -> list[dict]:
-    """Функция чтения и преобразования CSV файла в список словарей"""
-    # Внести информацию в readme
+def _read_raw_data(file_path: str) -> pd.DataFrame:
+    """Читает xlsx; если не вышло — пробует csv (фолбэк для битого/отсутствующего xlsx)."""
+    if file_path.lower().endswith((".xlsx", ".xls")):
+        try:
+            return pd.read_excel(file_path)
+        except Exception as e:
+            logger.warning("Не удалось прочитать Excel %s: %s. Пробую CSV.", file_path, e)
+            fallback = DEFAULT_CSV if file_path != DEFAULT_CSV else file_path
+            return pd.read_csv(fallback, sep=";", encoding="utf-8-sig")
+
+    return pd.read_csv(file_path, sep=";", encoding="utf-8-sig")
+
+
+def read_transactions(file_path: str = DEFAULT_XLSX) -> list[dict]:
+    """Читает транзакции из xlsx (или csv как фолбэк) и возвращает список словарей."""
     try:
-        data = pd.read_csv(file_path, sep=";", encoding="utf-8-sig")
+        data = _read_raw_data(file_path)
         records = data.to_dict(orient="records")
         formatted_records = []
 
         for row in records:
-
             formatted_row = {
                 "transaction_date": row.get("Дата операции"),
                 "payment_date": row.get("Дата платежа"),
@@ -56,21 +70,25 @@ def read_transactions(file_path: str = DEFAULT_CSV) -> list[dict]:
             }
             formatted_records.append(formatted_row)
 
-        logger.info(f"Успешно прочитан CSV: {file_path}. Строк: {len(data)}")
+        logger.info("Успешно прочитано: %s. Строк: %d", file_path, len(data))
         return formatted_records
 
     except FileNotFoundError:
-        logger.error(f"Файл не найден: {file_path}")
+        logger.error("Файл не найден: %s", file_path)
         return []
     except Exception as e:
-        logger.error(f"Ошибка при чтении CSV: {e}")
+        logger.error("Ошибка при чтении данных: %s", e)
         return []
 
 
 def _parse_date(s: str) -> datetime.datetime | None:
-    for fmt in ("%d.%m.%Y %H:%M", "%d.%m.%Y %H:%M:%S"):
+    if isinstance(s, datetime.datetime):
+        return s
+    if isinstance(s, pd.Timestamp):
+        return s.to_pydatetime()
+    for fmt in ("%d.%m.%Y %H:%M", "%d.%m.%Y %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
         try:
-            return datetime.datetime.strptime(s, fmt)
+            return datetime.datetime.strptime(str(s), fmt)
         except ValueError:
             continue
     return None
@@ -90,7 +108,6 @@ def _load_user_settings() -> dict[str, Any]:
 def _currency_rates(currencies: list[str]) -> list[dict]:
     """Возвращает курсы валют из списка с сайта ЦБ РФ."""
     url = "https://www.cbr.ru/scripts/XML_daily.asp"
-
     try:
         response = requests.get(url, timeout=10)
         response.raise_for_status()
@@ -120,14 +137,12 @@ def _currency_rates(currencies: list[str]) -> list[dict]:
 
 
 def _get_api_key() -> str | None:
-    """Возвращает API-ключ из .env или None"""
     return os.getenv("API_KEY")
 
 
 def _stock_prices(tickers: list[str]) -> list[dict]:
     """Возвращает цены акций по списку тикеров через Twelve Data."""
     url = "https://api.twelvedata.com/quote"
-
     api_key = _get_api_key()
     if api_key is None:
         logger.error("API_KEY не найден в .env")
@@ -157,8 +172,8 @@ def _stock_prices(tickers: list[str]) -> list[dict]:
             continue
 
         try:
-            price = float(close_in_data)
-        except ValueError, TypeError:
+            price = float(str(close_in_data).replace(",", "."))
+        except (ValueError, TypeError):
             continue
         list_stock_prices.append({"stock": ticker, "price": price})
 
@@ -166,15 +181,15 @@ def _stock_prices(tickers: list[str]) -> list[dict]:
     return list_stock_prices
 
 
+def _to_float(value: Any) -> float:
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return 0.0
+    return float(str(value).replace(",", "."))
+
+
 def main_view(date: str = "2021-09-15 10:00:00", interval: str = "M") -> str:
-    """Функция: принимает на вход строку с датой и второй необязательный параметр — диапазон данных.
-    По умолчанию диапазон равен одному месяцу "M" (с начала месяца, на который выпадает дата, по саму дату).
-    Возможные значения второго необязательного параметра:
-    W — неделя, на которую приходится дата;
-    M — месяц, на который приходится дата;
-    Y — год, на который приходится дата;
-    ALL — все данные до указанной даты.
-    Функция возвращает JSON-ответ"""
+    """JSON-ответ страницы «События»: расходы, поступления, курсы, акции,
+    5 транзакций по убыванию amount, топ-3 категорий по кешбэку."""
     data = read_transactions()
     date_obj = datetime.datetime.strptime(date, "%Y-%m-%d %H:%M:%S")
 
@@ -195,37 +210,45 @@ def main_view(date: str = "2021-09-15 10:00:00", interval: str = "M") -> str:
     categories_sum: dict[str, int] = {}
     total_income = 0
     income_sum: dict[str, int] = {}
+    cashback_sum: dict[str, float] = {}
+    period_transactions: list[dict] = []
 
     for row in data:
-        row_date_str = row.get("transaction_date")
-        if not row_date_str:
-            continue
-
-        row_date = _parse_date(row_date_str)
+        row_date = _parse_date(row.get("transaction_date"))
         if row_date is None:
             continue
         if not (start_date <= row_date <= date_obj):
             continue
 
-        amount = row.get("transaction_amount")
-        if amount is None or pd.isna(amount):
-            continue
-        correct_amount = amount.replace(",", ".")
-        float_amount = float(correct_amount)
+        amount = _to_float(row.get("transaction_amount"))
         category = row.get("category")
-        if category is None or pd.isna(category):
+        if category is None or (isinstance(category, float) and pd.isna(category)):
             continue
-        if float_amount < 0:
-            positive_amount = abs(round(float_amount))
+
+        period_transactions.append({
+            "date": row_date.strftime("%d.%m.%Y"),
+            "amount": round(amount),
+            "category": category,
+            "description": row.get("description", ""),
+        })
+
+        cb = _to_float(row.get("cashback"))
+        if cb > 0:
+            cashback_sum[category] = cashback_sum.get(category, 0.0) + cb
+
+        if amount < 0:
+            positive_amount = abs(round(amount))
             total_amount += positive_amount
             categories_sum[category] = categories_sum.get(category, 0) + positive_amount
         else:
-            income_amount = round(float_amount)
+            income_amount = round(amount)
             total_income += income_amount
             income_sum[category] = income_sum.get(category, 0) + income_amount
 
     sorted_categories_sum = sorted(categories_sum.items(), key=lambda item: item[1], reverse=True)
-    sorted_list: list[dict[str, Any]] = [{"category": key, "amount": amount} for key, amount in sorted_categories_sum]
+    sorted_list: list[dict[str, Any]] = [
+        {"category": key, "amount": amount} for key, amount in sorted_categories_sum
+    ]
 
     sorted_income_sum = sorted(income_sum.items(), key=lambda item: item[1], reverse=True)
     sorted_income_list = [{"category": key, "amount": amount} for key, amount in sorted_income_sum]
@@ -246,6 +269,15 @@ def main_view(date: str = "2021-09-15 10:00:00", interval: str = "M") -> str:
     else:
         top_7 = main_categories
 
+    # 5 транзакций по убыванию amount
+    top_5 = sorted(period_transactions, key=lambda x: x["amount"], reverse=True)[:5]
+
+    # Топ-3 категории по кешбэку
+    top_cashback = [
+        {"category": cat, "cashback": round(val, 2)}
+        for cat, val in sorted(cashback_sum.items(), key=lambda x: x[1], reverse=True)[:3]
+    ]
+
     settings = _load_user_settings()
 
     answer_data = {
@@ -257,6 +289,8 @@ def main_view(date: str = "2021-09-15 10:00:00", interval: str = "M") -> str:
         "income": {"total_amount": total_income, "main": sorted_income_list},
         "currency_rates": _currency_rates(settings.get("user_currencies", [])),
         "stock_prices": _stock_prices(settings.get("user_stocks", [])),
+        "transactions": top_5,
+        "cashback": top_cashback,
     }
     logger.info("main_view: расходов=%d, доходов=%d, интервал=%s", total_amount, total_income, interval)
     return json.dumps(answer_data, ensure_ascii=False, indent=2)
