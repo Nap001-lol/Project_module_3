@@ -64,6 +64,7 @@ def _build_wrapper(func: Callable[..., Any], filename: Optional[str]) -> Callabl
         result = func(*args, **kwargs)
         _write_report(result, filename)
         return result
+
     return wrapper
 
 

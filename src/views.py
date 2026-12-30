@@ -24,9 +24,7 @@ logger = logging.getLogger(__name__)
 if not logger.handlers:
     logger.setLevel(logging.DEBUG)
     _handler = logging.FileHandler(LOG_DIR / "views.log", mode="w", encoding="utf-8")
-    _handler.setFormatter(
-        logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
-    )
+    _handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
     logger.addHandler(_handler)
 
 
@@ -100,7 +98,7 @@ def _load_user_settings() -> dict[str, Any]:
             data = json.load(f)
         if isinstance(data, dict):
             return data
-    except (FileNotFoundError, json.JSONDecodeError):
+    except FileNotFoundError, json.JSONDecodeError:
         logger.warning("user_settings.json не найден/битый, используются значения по умолчанию")
     return {"user_currencies": ["USD", "EUR"], "user_stocks": ["AAPL", "MSFT"]}
 
@@ -173,7 +171,7 @@ def _stock_prices(tickers: list[str]) -> list[dict]:
 
         try:
             price = float(str(close_in_data).replace(",", "."))
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             continue
         list_stock_prices.append({"stock": ticker, "price": price})
 
@@ -214,7 +212,10 @@ def main_view(date: str = "2021-09-15 10:00:00", interval: str = "M") -> str:
     period_transactions: list[dict] = []
 
     for row in data:
-        row_date = _parse_date(row.get("transaction_date"))
+        row_date_str = row.get("transaction_date")
+        if not isinstance(row_date_str, str):
+            continue
+        row_date = _parse_date(row_date_str)
         if row_date is None:
             continue
         if not (start_date <= row_date <= date_obj):
@@ -225,12 +226,14 @@ def main_view(date: str = "2021-09-15 10:00:00", interval: str = "M") -> str:
         if category is None or (isinstance(category, float) and pd.isna(category)):
             continue
 
-        period_transactions.append({
-            "date": row_date.strftime("%d.%m.%Y"),
-            "amount": round(amount),
-            "category": category,
-            "description": row.get("description", ""),
-        })
+        period_transactions.append(
+            {
+                "date": row_date.strftime("%d.%m.%Y"),
+                "amount": round(amount),
+                "category": category,
+                "description": row.get("description", ""),
+            }
+        )
 
         cb = _to_float(row.get("cashback"))
         if cb > 0:
@@ -246,9 +249,7 @@ def main_view(date: str = "2021-09-15 10:00:00", interval: str = "M") -> str:
             income_sum[category] = income_sum.get(category, 0) + income_amount
 
     sorted_categories_sum = sorted(categories_sum.items(), key=lambda item: item[1], reverse=True)
-    sorted_list: list[dict[str, Any]] = [
-        {"category": key, "amount": amount} for key, amount in sorted_categories_sum
-    ]
+    sorted_list: list[dict[str, Any]] = [{"category": key, "amount": amount} for key, amount in sorted_categories_sum]
 
     sorted_income_sum = sorted(income_sum.items(), key=lambda item: item[1], reverse=True)
     sorted_income_list = [{"category": key, "amount": amount} for key, amount in sorted_income_sum]
